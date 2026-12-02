@@ -134,8 +134,23 @@ class PaperWorker:
                     ct_vals[item.get("instId", "")] = self._finite(item.get("ctVal")) or 1.0
                 self.instruments_ct_val_cache = ct_vals
 
-            res = await client.request("GET", "/api/v5/account/positions-history", params={"instType": "SWAP", "limit": str(limit)}, private=True)
-            data = res.get("data") or []
+            data = []
+            before = None
+            page_size = min(max(limit, 1), 100)
+            while len(data) < limit:
+                params = {"instType": "SWAP", "limit": str(page_size)}
+                if before:
+                    params["before"] = before
+                res = await client.request("GET", "/api/v5/account/positions-history", params=params, private=True)
+                page = res.get("data") or []
+                if not page:
+                    break
+                data.extend(page)
+                next_before = str(page[-1].get("uTime") or "")
+                if len(page) < page_size or not next_before or next_before == before:
+                    break
+                before = next_before
+            data = data[:limit]
             closed_positions = []
             for p in data:
                 inst_id = str(p.get("instId") or "")
@@ -255,6 +270,38 @@ class PaperWorker:
         self.recent_losses_cache = losses_display
         self.last_losses_sync_at = now
         return self.recent_losses_cache[:max_items]
+
+    async def _trade_guard_reason(self, symbol: str, portfolio: dict) -> str | None:
+        """Stop new entries after a loss streak or when a small account is saturated."""
+        equity = self._finite(portfolio.get("equity")) or 0.0
+        positions = portfolio.get("positions") or {}
+        position_count = len(positions) if isinstance(positions, dict) else len(positions)
+        if equity > 0 and equity < 50 and position_count >= getattr(self.settings, "max_open_positions_small_account", 1):
+            return "small_account_max_open_positions"
+        if equity <= 0.01:
+            return "insufficient_equity"
+
+        rows = await self._get_positions_history(100)
+        rows = sorted(rows, key=lambda row: int(row.get("u_time") or 0), reverse=True)
+        pause_count = getattr(self.settings, "consecutive_loss_pause_count", 3)
+        same_count = getattr(self.settings, "same_symbol_loss_pause_count", 2)
+        pause_seconds = getattr(self.settings, "loss_pause_seconds", 1800)
+        now_ms = int(time.time() * 1000)
+        recent = rows[:pause_count]
+        if len(recent) >= pause_count and all(float(row.get("realized_pnl") or 0.0) < 0 for row in recent) and (
+            pause_seconds <= 0 or now_ms - int(recent[0].get("u_time") or 0) <= pause_seconds * 1000
+        ):
+            return "consecutive_loss_pause"
+        same_losses = [
+            row for row in rows
+            if str(row.get("symbol") or "").replace("-SWAP", "") == symbol.replace("-SWAP", "")
+            and float(row.get("realized_pnl") or 0.0) < 0
+        ]
+        if len(same_losses) >= same_count and all(float(row.get("realized_pnl") or 0.0) < 0 for row in same_losses[:same_count]) and (
+            pause_seconds <= 0 or now_ms - int(same_losses[0].get("u_time") or 0) <= pause_seconds * 1000
+        ):
+            return "same_symbol_loss_pause"
+        return None
 
     def _account_equity(self) -> tuple[float | None, str]:
         """Funded equity when the read-only exchange sync is live, else the paper ledger."""
@@ -1263,12 +1310,27 @@ class PaperWorker:
         prices = {symbol: snapshot.last}
         prices.update({item_symbol: position.entry_price for item_symbol, position in self.broker.positions.items()})
         portfolio = self._portfolio_context(prices)
+        guard_reason = await self._trade_guard_reason(symbol, portfolio)
+        if guard_reason:
+            self.last_ai_advisory_at[symbol] = time.time()
+            return await self._persist_precheck_consensus(round_id, symbol, decision, {
+                "symbol": symbol,
+                "proposal": {"action": decision.get("action"), "reason": decision.get("reason")},
+                "portfolio": portfolio,
+            }, guard_reason)
         orderbook = self._orderbook_context(orderbook_response, snapshot.last, self._orderbook_budget(portfolio))
         slippage = orderbook.get("estimated_buy_slippage_pct")
         risk = self._risk_context(portfolio["equity"], symbol, spread, slippage)
         news = await self._fetch_news(symbol)
         await self._get_recent_losses_memory()
         proposal = self._proposal_context(snapshot, decision, portfolio, slippage, symbol=symbol)
+        minimum_rr = getattr(self.settings, "minimum_trade_risk_reward", 1.5)
+        if proposal.get("risk_reward_ratio") is not None and proposal["risk_reward_ratio"] < minimum_rr:
+            self.last_ai_advisory_at[symbol] = time.time()
+            return await self._persist_precheck_consensus(
+                round_id, symbol, decision, {"symbol": symbol, "proposal": proposal, "portfolio": portfolio},
+                "minimum_risk_reward_not_met",
+            )
         agent_snapshot = self._agent_snapshot(
             symbol, snapshot, values, row, orderbook, spread, portfolio, risk, news, proposal, candles, htf_trend=htf_trend
         )

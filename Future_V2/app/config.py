@@ -67,6 +67,11 @@ class Settings(BaseSettings):
     tp6_pct: float = Field(.065, gt=0, le=1)
     tp7_pct: float = Field(.080, gt=0, le=1)
     max_total_exposure_pct: float = Field(.30, ge=0, le=1)
+    max_open_positions_small_account: int = Field(1, ge=1, le=10)
+    consecutive_loss_pause_count: int = Field(3, ge=1, le=20)
+    same_symbol_loss_pause_count: int = Field(2, ge=1, le=20)
+    loss_pause_seconds: int = Field(1800, ge=0)
+    minimum_trade_risk_reward: float = Field(1.5, gt=0)
     risk_per_trade_pct: float = Field(.005, ge=0, le=1); daily_loss_limit_pct: float = Field(.02, ge=0, le=1)
     max_drawdown_pct: float = Field(.10, ge=0, le=1); max_spread_pct: float = Field(.001, ge=0)
     max_slippage_pct: float = Field(.002, ge=0); enable_live_trading: bool = False

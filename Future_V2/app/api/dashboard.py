@@ -74,6 +74,7 @@ const usd = (v) => (v === null || v === undefined || v === "") ? "-" : "$" + Num
 const tok = (v) => (v === null || v === undefined) ? "-" : Number(v).toLocaleString();
 const pct = (v, d=2) => (v === null || v === undefined || v === "") ? "-" : (Number(v)*100).toFixed(d) + "%";
 const when = (ts) => ts ? new Date(Number(ts) < 2000000000 ? Number(ts)*1000 : ts).toLocaleString() : "-";
+const dateTime = (value) => value ? new Date(value).toLocaleString() : "-";
 const clsPnl = (v) => Number(v || 0) >= 0 ? "pnl-pos" : "pnl-neg";
 function tag(v){ const x=String(v||"hold").toLowerCase(); return "<span class=\"tag " + esc(x) + "\">" + esc(x) + "</span>"; }
 function listPositions(p){ const raw=(p||{}).positions||{}; return Array.isArray(raw) ? raw : Object.values(raw); }
@@ -81,13 +82,16 @@ function kpi(k,v,s){ return "<div class=\"kpi\"><div class=\"k\">"+esc(k)+"</div
 function renderKpis(d){
   const totals=d.summary.totals||{}, day=d.summary.last_24h||{}, p=d.portfolio||{}, lr=d.last_ai_round||{}, u=lr.usage||{};
   const monthlyPnl=Number(d.monthly_realized_pnl||0);
+  const monthlyEnd=d.generated_at ? new Date(d.generated_at) : new Date();
+  const monthlyStart=new Date(monthlyEnd.getTime() - 30*86400000);
+  const monthlyRange="Từ " + dateTime(monthlyStart) + " đến " + dateTime(monthlyEnd);
   const positions=listPositions(p), fallback=(d.summary.agents||[]).reduce((a,x)=>a+Number(x.fallback_calls||0),0), calls=(d.summary.agents||[]).reduce((a,x)=>a+Number(x.calls||0),0);
   $("kpis").innerHTML = [
     kpi("OKX equity", usd(p.equity), "cash " + usd(p.available_cash ?? p.cash) + " · PnL <span class=\"" + clsPnl(p.unrealized_pnl) + "\">" + usd(p.unrealized_pnl) + "</span>"),
     kpi("Open positions", n(positions.length,0), esc(p.source||"paper") + " · read-only"),
     kpi("Last AI cost", lr.usage_recorded ? usd(u.estimated_cost_usd) : "-", tok(u.total_tokens) + " tokens · " + n(u.agent_count,0) + " agents"),
     kpi("24h AI spend", usd(day.estimated_cost_usd), n(day.rounds,0) + " rounds · " + tok(day.total_tokens) + " tokens"),
-    kpi("30-day realized PnL", "<span class=\"" + clsPnl(monthlyPnl) + "\">" + usd(monthlyPnl) + "</span>", "Closed positions - last 30 days"),
+    kpi("30-day realized PnL", "<span class=\"" + clsPnl(monthlyPnl) + "\">" + usd(monthlyPnl) + "</span>", monthlyRange),
     kpi("All-time cost", usd(totals.estimated_cost_usd), tok(totals.total_tokens) + " tokens"),
     kpi("AI rounds", n(totals.rounds,0), tok(totals.agent_calls) + " agent calls"),
     kpi("Fallbacks", n(fallback,0), "of " + n(calls,0) + " calls"),
