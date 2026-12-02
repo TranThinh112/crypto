@@ -150,7 +150,16 @@ class PaperWorker:
                 if len(page) < page_size or not next_before or next_before == before:
                     break
                 before = next_before
-            data = data[:limit]
+            # OKX pagination can repeat the boundary row; never count one close twice.
+            unique_rows = {}
+            for item in data:
+                key = (
+                    str(item.get("posId") or ""),
+                    str(item.get("uTime") or ""),
+                    str(item.get("instId") or ""),
+                )
+                unique_rows[key] = item
+            data = list(unique_rows.values())[:limit]
             closed_positions = []
             for p in data:
                 inst_id = str(p.get("instId") or "")
