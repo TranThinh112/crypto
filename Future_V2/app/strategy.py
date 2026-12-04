@@ -30,6 +30,7 @@ def signal(
     macd = float(latest["macd"])
     macd_signal = float(latest["macd_signal"])
     atr = float(latest["atr"])
+    volume_z = float(latest.get("volume_z", 0.0) or 0.0)
     # Base stop distance fallback (e.g. 1.5 * atr, minimum min_stop_pct)
     base_stop_distance = max(1.5 * atr, close * min_stop_pct)
 
@@ -87,6 +88,40 @@ def signal(
     else:
         recent_bounce_risk = False
 
+    # Require a clean trend and confirmation candle before sending a signal onward.
+    if candles is None or len(candles) < 25:
+        return {"action": "hold", "reason": "scan_insufficient_candles"}
+    close_series = candles["close"].astype(float)
+    ema20_series = close_series.ewm(span=20, adjust=False).mean()
+    ema20_prev = float(ema20_series.iloc[-4])
+    ema20_slope_pct = (ema20 - ema20_prev) / ema20_prev if ema20_prev else 0.0
+    slope_floor = 0.00015
+    latest_candle = candles.iloc[-1]
+    candle_open = float(latest_candle["open"])
+    candle_high = float(latest_candle["high"])
+    candle_low = float(latest_candle["low"])
+    candle_close = float(latest_candle["close"])
+    candle_range = max(candle_high - candle_low, close * 1e-6)
+    candle_body_ratio = abs(candle_close - candle_open) / candle_range
+    candle_atr_ratio = candle_range / max(atr, close * 1e-6)
+    previous_candle = candles.iloc[-2]
+    prev_open = float(previous_candle["open"])
+    prev_close = float(previous_candle["close"])
+    lower_shadow = min(candle_open, candle_close) - candle_low
+    upper_shadow = candle_high - max(candle_open, candle_close)
+    bullish_engulfing = prev_close < prev_open and candle_close > candle_open and candle_open <= prev_close and candle_close >= prev_open
+    bearish_engulfing = prev_close > prev_open and candle_close < candle_open and candle_open >= prev_close and candle_close <= prev_open
+    hammer = candle_close > candle_open and lower_shadow >= candle_range * 0.45 and upper_shadow <= candle_range * 0.25
+    shooting_star = candle_close < candle_open and upper_shadow >= candle_range * 0.45 and lower_shadow <= candle_range * 0.25
+    doji = candle_body_ratio < 0.18
+    candle_pattern = "bullish_engulfing" if bullish_engulfing else "bearish_engulfing" if bearish_engulfing else "hammer" if hammer else "shooting_star" if shooting_star else "doji" if doji else "none"
+    if candle_body_ratio < 0.25:
+        return {"action": "hold", "reason": "scan_weak_confirmation_candle"}
+    if candle_atr_ratio > 2.2:
+        return {"action": "hold", "reason": "scan_volatility_spike"}
+    if abs(volume_z) > 3.5:
+        return {"action": "hold", "reason": "scan_abnormal_volume"}
+
     # Guard: Detect recent top rejection to avoid buying into top-drop
     if candles is not None and len(candles) >= 5:
         tail8 = candles.tail(8)
@@ -118,7 +153,14 @@ def signal(
 
     # BUY condition: Support established trend (close > ema20 > ema50) OR fresh breakout (close > ema20 and macd > macd_signal)
     is_buy_trend = (close > ema20 > ema50) or (close > ema20 and ema20 >= ema50 * 0.995 and macd > macd_signal and macd > 0)
-    if is_buy_trend and 45 <= rsi <= 66 and macd > macd_signal:
+    resistance = float(candles.tail(20)["high"].astype(float).max())
+    support = float(candles.tail(20)["low"].astype(float).min())
+    near_resistance = resistance > close and (resistance - close) / close < 0.003
+    near_support = support < close and (close - support) / close < 0.003
+    buy_confirmed = candle_close > candle_open and ema20_slope_pct >= slope_floor and candle_pattern in ("bullish_engulfing", "hammer")
+    short_confirmed = candle_close < candle_open and ema20_slope_pct <= -slope_floor and candle_pattern in ("bearish_engulfing", "shooting_star")
+
+    if is_buy_trend and 45 <= rsi <= 64 and macd > macd_signal and buy_confirmed:
         if htf_trend == "bearish":
             return {"action": "hold", "reason": "htf_trend_conflict_bearish", "htf_trend": "bearish"}
         if over_extended_buy:
@@ -127,6 +169,8 @@ def signal(
             return {"action": "hold", "reason": "bollinger_upper_overbought", "htf_trend": htf_trend or "aligned"}
         if recent_drop_risk:
             return {"action": "hold", "reason": "recent_top_rejection_pullback", "htf_trend": htf_trend or "aligned"}
+        if near_resistance:
+            return {"action": "hold", "reason": "scan_too_close_to_resistance", "htf_trend": htf_trend or "aligned"}
         return {
             "action": "buy",
             "reason": "trend_momentum",
@@ -141,10 +185,11 @@ def signal(
                 **ladder,
             },
             "htf_trend": htf_trend or "aligned",
+            "candle_pattern": candle_pattern,
         }
 
     # SHORT condition: Requires clear downward trend with momentum, rejecting near-support/exhaustion
-    if close < ema20 < ema50 and 38 <= rsi <= 50 and macd < macd_signal:
+    if close < ema20 < ema50 and 40 <= rsi <= 50 and macd < macd_signal and short_confirmed:
         if htf_trend == "bullish":
             return {"action": "hold", "reason": "htf_trend_conflict_bullish", "htf_trend": "bullish"}
         if over_extended_short:
@@ -153,6 +198,8 @@ def signal(
             return {"action": "hold", "reason": "bollinger_lower_oversold", "htf_trend": htf_trend or "aligned"}
         if recent_bounce_risk:
             return {"action": "hold", "reason": "recent_bottom_bounce_rebound", "htf_trend": htf_trend or "aligned"}
+        if near_support:
+            return {"action": "hold", "reason": "scan_too_close_to_support", "htf_trend": htf_trend or "aligned"}
         return {
             "action": "sell",
             "reason": "trend_momentum_short",
@@ -167,5 +214,6 @@ def signal(
                 **ladder,
             },
             "htf_trend": htf_trend or "aligned",
+            "candle_pattern": candle_pattern,
         }
     return {"action": "hold", "reason": "no_conservative_setup"}
